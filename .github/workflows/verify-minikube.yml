@@ -1,0 +1,58 @@
+name: Verify Minikube greeting
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - name: Check out the challenge
+        uses: actions/checkout@v4
+
+      - name: Create a local Minikube cluster
+        run: |
+          minikube start --driver=docker --kubernetes-version=v1.34.0 --cpus=2 --memory=3072
+          minikube addons enable ingress
+          kubectl -n ingress-nginx rollout status deployment/ingress-nginx-controller --timeout=180s
+          kubectl -n ingress-nginx wait --for=condition=complete job/ingress-nginx-admission-patch --timeout=120s
+
+      - name: Build the starter application and load it into Minikube
+        run: |
+          sed 's/^FROM node:6-alpine$/FROM node:22-alpine/' Dockerfile > "$RUNNER_TEMP/Dockerfile.greeting"
+          grep -qx 'FROM node:22-alpine' "$RUNNER_TEMP/Dockerfile.greeting"
+          docker build -f "$RUNNER_TEMP/Dockerfile.greeting" -t learnkube-greeting:local .
+          minikube image load learnkube-greeting:local
+
+      - name: Deploy the four resources
+        run: |
+          kubectl apply -f configmap.yaml -f deployment.yaml -f service.yaml -f ingress.yaml
+          kubectl rollout status deployment/greeting --timeout=120s
+
+      - name: Check the HTTP response through the node IP
+        run: |
+          url="http://$(minikube ip)/"
+          expected="$RUNNER_TEMP/expected-body"
+          actual="$RUNNER_TEMP/actual-body"
+          printf '%s' 'Hello Tiancheng!' > "$expected"
+          for attempt in $(seq 1 30); do
+            if curl --noproxy '*' --fail --silent --show-error --max-time 3 "$url" -o "$actual" && cmp -s "$expected" "$actual"; then
+              cat "$actual"
+              printf '\n'
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "The ingress did not return the expected response at $url" >&2
+          exit 1
+
+      - name: Show Kubernetes state on failure
+        if: failure()
+        run: |
+          kubectl get pods,services,ingresses -A -o wide
+          kubectl get events -A --sort-by=.metadata.creationTimestamp | tail -30
